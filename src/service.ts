@@ -1,7 +1,6 @@
 import { mkdir, open, readFile, readdir, link, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import lockfile from "proper-lockfile";
 import {
   bind,
   checkGuard,
@@ -135,20 +134,12 @@ async function retain(path: string, intent: Intent): Promise<Intent> {
     await unlink(temporary).catch(() => {});
   }
 }
-// Writers serialize on an advisory lock directory (`.pi-presence.lock`) that
-// Pi itself uses for settings/auth (proper-lockfile). A crashed holder's lock
-// goes stale and is reclaimed; publication stays atomic and non-overwriting.
-export const journalLock = (path: string) =>
-  lockfile.lock(join(path, ".pi-presence"), {
-    stale: 15000,
-    update: 5000,
-    realpath: false,
-    retries: { retries: 10, factor: 1.2, minTimeout: 50, maxTimeout: 1000 },
-  });
-export const writeLocked: Writer = async (intent, signal) => {
+// No advisory lock: each entry is published atomically (temp file + hard
+// link) under a unique invocation-derived name, so concurrent writers cannot
+// corrupt the journal and a crashed holder can never poison it.
+export const writeEntry: Writer = async (intent, signal) => {
   signal?.throwIfAborted();
   await checkGuard(intent.guard);
-  const release = await journalLock(intent.guard.path);
   try {
     signal?.throwIfAborted();
     const entry = await publish(intent);
@@ -158,14 +149,12 @@ export const writeLocked: Writer = async (intent, signal) => {
       error: (error as Error).message,
       pending: !signal?.aborted,
     };
-  } finally {
-    await release();
   }
 };
 export class PresenceService {
   readonly agentDir: string;
   readonly writer: Writer;
-  constructor(agentDir: string, writer: Writer = writeLocked) {
+  constructor(agentDir: string, writer: Writer = writeEntry) {
     this.agentDir = agentDir;
     this.writer = writer;
   }

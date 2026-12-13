@@ -1,10 +1,11 @@
-// Journal administration uses the same advisory lock as presence_write. No web
-// process owns a second journal or changes an entry's original timestamp.
+// Journal administration runs lock-free: every change is applied atomically
+// (temp file + rename or unlink) and a revision check rejects stale drafts.
+// No web process owns a second journal or changes an entry's original timestamp.
 import { constants } from 'node:fs';
 import { open, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { journalLock, loadConfig, type Config } from './service.ts';
+import { loadConfig, type Config } from './service.ts';
 import { bind, checkGuard, hash, history, listPage, locate, owner, publish, syncDirectory, type History, type Guard, unique } from './store.ts';
 
 function fail(message: string, status = 400): never { throw Object.assign(new Error(message), { status }); }
@@ -29,15 +30,11 @@ async function atomic(path: string, data: string) {
   } finally { await unlink(temporary).catch(() => {}); }
 }
 export interface Change { action: string; revision?: string; id?: string; text?: string; requestId?: string; target?: string; position?: string }
-async function applyChange(agentDir: string, input: Change, lockedGuard?: Guard, cwd = process.cwd(), selectedConfig?: Config) {
+async function applyChange(agentDir: string, input: Change, cwd = process.cwd(), selectedConfig?: Config) {
   if (!input || !['create', 'edit', 'delete', 'move'].includes(input.action)) fail('Choose a supported presence action.');
   const config = selectedConfig ?? await loadConfig(agentDir, cwd);
   const path = await locate(config.root, config.user, config.defaultUser, true, config.agentUser, config.directory);
   const guard = await bind(path);
-  if (lockedGuard) {
-    await checkGuard(lockedGuard);
-    if (JSON.stringify(guard) !== JSON.stringify(lockedGuard)) fail('Presence profile changed while waiting to save. Refresh before retrying.', 409);
-  }
   const found = await history(path);
   if (input.action === 'create') {
     if (typeof input.requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(input.requestId)) fail('A creation request ID is required.');
@@ -72,12 +69,5 @@ async function applyChange(agentDir: string, input: Change, lockedGuard?: Guard,
 export async function manageJournal(agentDir: string, input: Change, cwd = process.cwd(), validateConfig?: (config: Config) => void | Promise<void>, settings?: Record<string, unknown>) {
   const config = await loadConfig(agentDir, cwd, settings);
   await validateConfig?.(config);
-  const path = await locate(config.root, config.user, config.defaultUser, true, config.agentUser, config.directory);
-  const guard = await bind(path);
-  const release = await journalLock(path);
-  try {
-    return await applyChange(agentDir, input, guard, cwd, config);
-  } finally {
-    await release();
-  }
+  return await applyChange(agentDir, input, cwd, config);
 }

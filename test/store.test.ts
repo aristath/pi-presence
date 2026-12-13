@@ -13,12 +13,14 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PresenceService, writeLocked, type Config } from "../src/service.ts";
+import { PresenceService, writeEntry, type Config } from "../src/service.ts";
 import {
   hash,
   history,
+  key,
   readEntry,
   contextText,
+  unique,
   bind,
   locate,
   type Entry,
@@ -88,7 +90,7 @@ test("writes preserve the existing entry format and old-state deduplication", as
     0o600,
   );
 });
-test("independent concurrent writers reuse one normalized state", async () => {
+test("concurrent independent writers all save; the view collapses normalized duplicates", async () => {
   const f = await fixture();
   const another = new PresenceService(f.agent);
   const results = await Promise.all([
@@ -97,11 +99,13 @@ test("independent concurrent writers reuse one normalized state", async () => {
     f.service.write(f.config, "Café ready", "three"),
   ]);
   assert.ok(results.every((result) => result.entry && !result.error));
-  assert.equal(new Set(results.map((result) => result.entry!.id)).size, 1);
-  assert.equal(
-    (await ids(await locate(f.config.root, "user-1", "user-1"))).length,
-    1,
-  );
+  // Writes are atomic but no longer serialized: a concurrent duplicate may
+  // reach the journal, and the view layer is what collapses it.
+  const found = await history(await locate(f.config.root, "user-1", "user-1"));
+  assert.equal(found.entries.length, 3);
+  for (const entry of found.entries)
+    assert.equal(key(entry.text), key("Café ready"));
+  assert.equal(unique(found.entries).length, 1);
 });
 test("a lost reply recovers the exact published ID and timestamp", async () => {
   const f = await fixture();
@@ -109,7 +113,7 @@ test("a lost reply recovers the exact published ID and timestamp", async () => {
   f.config.agentUser = "assistant";
   let accepted: Entry | undefined;
   const lost = new PresenceService(f.agent, async (intent) => {
-    const result = await writeLocked(intent);
+    const result = await writeEntry(intent);
     accepted = result.entry;
     throw new Error("lost after publication");
   });
